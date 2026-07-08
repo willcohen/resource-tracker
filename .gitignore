@@ -7,7 +7,17 @@ tmp/
 /.direnv
 .envrc
 /.lsp
+.mcp.json
+.calva/
+.claude/
+CLAUDE.md
+WORKPLAN.md
+docs/plans/
+bench-results/
+.cpcache/
 /node_modules
+*.allium
 flake.lock
 package-lock.json
 resource.mjs
+test/cljc/*.mjs

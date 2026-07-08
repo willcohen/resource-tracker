@@ -1,3 +1,9 @@
+;; Copyright Will Cohen
+;; SPDX-License-Identifier: EPL-1.0
+;;
+;; A Squint/CLJS port of tech.resource (techascent/tech.resource),
+;; which is distributed under the Eclipse Public License v1.0.
+
 (ns resource
   (:require [clojure.string :as string]))
 
@@ -7,26 +13,47 @@
 
 (def ^:dynamic *resource-debug-double-free* nil)
 
+(defn set-debug-double-free!
+  "Toggle duplicate-track detection (off by default). A setter exists
+  because squint compiles ^:dynamic to a plain module var that an
+  ES-module importer cannot `set!` directly."
+  [enabled?]
+  (set! *resource-debug-double-free* enabled?))
+
 (defn stack-do-release [item]
   (when item
     (try
       (cond
-        (instance? cljs.core/Ifn item) (item)
+        (fn? item) (item)
+        (fn? (aget item js/Symbol.dispose))
+        (.call (aget item js/Symbol.dispose) item)
+        ;; The async disposer's Promise escapes uncaught: this try/catch
+        ;; is synchronous, so a rejection surfaces to whoever keeps the
+        ;; return value (or as an unhandledRejection at fire-and-forget
+        ;; callsites). Draining pending async disposes is a consumer
+        ;; concern — see clj-native/pool.cljc `flush-pending-disposes!`.
+        (fn? (aget item js/Symbol.asyncDispose))
+        (.call (aget item js/Symbol.asyncDispose) item)
+        (fn? (.-close item))
+        (.close item)
         :else (throw
-               (js/Error. "item is not an IFn:" (type item))))
+               (js/Error. (str "item is not a function or disposable: " (type item)))))
       (catch :default e
-        (js/console.warn (string/join [e "Failed to release" item]))))))
+        (js/console.warn (string/join " " [e "Failed to release" item]))))))
 
 (defn stack-track
+  "Low-level stack-mode tracker; prefer `track` for validation and
+  dispatch. The 1-arity form tracks `item` as its own disposer, so item
+  must be something stack-do-release can release: a function, or an
+  object exposing [Symbol.dispose], [Symbol.asyncDispose], or .close()."
   ([item dispose-fn]
-   (let [log-fn js/console.log]
-    (when (and *resource-debug-double-free*
-              (some #(identical? item %) @*resource-context*))
+   (when (and *resource-debug-double-free*
+              (some #(identical? item (first %)) @*resource-context*))
      (throw (ex-info "Duplicate track detected; this will result in a double free"
                      {:item item})))
-    (when-not *bound-resource-context?*
-     (log-fn "Stack resource tracking used but no resource context bound.
-This is probably a memory leak.")))
+   (when-not *bound-resource-context?*
+     (js/console.log "Stack resource tracking used but no resource context bound.
+This is probably a memory leak."))
    (swap! *resource-context* conj [item dispose-fn])
    item)
   ([item]
@@ -37,9 +64,13 @@ This is probably a memory leak.")))
   They will not be released unless added again with track"
   [pred]
   (loop [resources @*resource-context*]
+    ;; `apply list` (not `doall`) is load-bearing: squint's `doall`
+    ;; on a lazy seq returns a plain Array, and `conj` on an Array
+    ;; appends (FIFO) instead of prepending (LIFO). Re-listing keeps
+    ;; the atom's value a List so `stack-track`'s `swap! ... conj`
+    ;; preserves head-first ordering.
     (let [retval (filter (comp pred first) resources)
-          leftover (->> (remove (comp pred first) resources)
-                        doall)]
+          leftover (apply list (remove (comp pred first) resources))]
       (if-not (compare-and-set! *resource-context* resources leftover)
         (recur @*resource-context*)
         retval))))
@@ -48,7 +79,7 @@ This is probably a memory leak.")))
 (defn stack-ignore
   "Ignore specifically this resource."
   [item]
-  (stack-ignore-resources #(= item %))
+  (stack-ignore-resources #(identical? item %))
   item)
 
 
@@ -56,30 +87,27 @@ This is probably a memory leak.")))
   "Release this resource and remove it from tracking.  Exceptions propagate to callers."
   [item]
   (when item
-    (let [release-list (first (stack-ignore-resources #(= item %)))]
-      (when release-list
-        (stack-do-release (ffirst release-list))))))
+    (reduce (fn [_ entry]
+              (stack-do-release (second entry)))
+            nil
+            (stack-ignore-resources #(identical? item %)))))
 
 
 (defn stack-release-resource-seq
-  "Release a resource context returned from return-resource-context."
+  "Release the [item dispose-fn] entries of a captured resource seq (e.g.
+  a closeable context's entries). Dispose errors are logged by
+  stack-do-release, not surfaced to the caller."
   [res-ctx & {:keys [pred]
               :or {pred identity}}]
-  (->> res-ctx
-       (filter (comp pred first))
-       ;;Avoid holding onto head.
-       (map (fn [[_ dispose-fn]]
-              (try
-                (stack-do-release dispose-fn)
-                nil
-                (catch :default e e))))
-       doall))
+  (reduce (fn [_ [_ dispose-fn]]
+            (stack-do-release dispose-fn))
+          nil
+          (filter (comp pred first) res-ctx)))
 
 
 (defn stack-release-current-resources
-  "Release all resources matching either a predicate or all resources currently tracked.
-  Returns any exceptions that happened during release but continues to attempt to
-  release anything else in the resource list."
+  "Release tracked resources matching pred (default: all). Continues past
+  a throwing dispose; errors are logged, not surfaced."
   ([pred]
    (let [leftover (stack-ignore-resources pred)]
      (stack-release-resource-seq leftover)))
@@ -87,81 +115,127 @@ This is probably a memory leak.")))
    (stack-release-current-resources (constantly true))))
 
 
-(defmacro stack-with-resource-context
-  "Begin a new resource context.  Any resources added while this context is open will be
-  released when the context ends."
-  [& body]
-  `(with-bindings {#'*resource-context* (atom (list))
-                   #'*bound-resource-context?* true}
-     (try
-       ~@body
-       (finally
-         (stack-release-current-resources)))))
+(defn close-context
+  "Idempotently release a closeable context's entries (LIFO). Also
+  reachable as ctx.close() and ctx[Symbol.dispose]()."
+  [ctx]
+  (when-not (.-closed ctx)
+    (set! (.-closed ctx) true)
+    (stack-release-resource-seq @(.-entries ctx))
+    (reset! (.-entries ctx) (list))))
 
 
-(defmacro stack-with-bound-resource-seq
-  "Run code and return both the return value and the (updated,appended) resources
-  created.
-  Returns:
-  {:return-value retval
-  :resource-seq resources}"
-  [resource-seq & body]
-  ;;It is important the resources sequences is a list.
-  `(with-bindings {#'*resource-context* (atom (seq ~resource-seq))
-                   #'*bound-resource-context?* true}
-     (try
-       (let [retval# (do ~@body)]
-         {:return-value retval#
-          :resource-seq @*resource-context*})
-       (catch :default e#
-         (stack-release-current-resources)
-         (throw e#)))))
+(defn make-closeable-context
+  "Run body-fn under a fresh context, capturing tracked entries into the
+  returned handle WITHOUT releasing them, for ES2023 `using` and for
+  carrying a scope across async boundaries a dynamic var can't reach.
+  Returns ctx (sync body) or Promise<ctx> (Promise body). Handle: .value
+  (body return), .entries (atom of [item dispose-fn], LIFO on close),
+  .closed, .close(), [Symbol.dispose]. JVM analogue: closeable! (sync).
+
+  NOT safe under interleaved concurrent calls: squint compiles
+  *resource-context* to a module global, so an overlapping context
+  clobbers the binding. No consumer uses overlapping async contexts."
+  [body-fn]
+  (let [old-ctx *resource-context*
+        old-bound? *bound-resource-context?*
+        fresh-atom (atom (list))
+        restore! (fn []
+                   (set! *resource-context* old-ctx)
+                   (set! *bound-resource-context?* old-bound?))
+        build-ctx (fn [value]
+                    (let [ctx (js-obj)]
+                      (set! (.-value ctx) value)
+                      (set! (.-entries ctx) fresh-atom)
+                      (set! (.-closed ctx) false)
+                      (set! (.-close ctx) (fn [] (close-context ctx)))
+                      (aset ctx js/Symbol.dispose (fn [] (close-context ctx)))
+                      ctx))]
+    (set! *resource-context* fresh-atom)
+    (set! *bound-resource-context?* true)
+    ;; The try wraps ONLY body-fn: build-ctx and the success-path restore!
+    ;; run OUTSIDE it. On a throw/rejection the inner context is still
+    ;; current, so stack-release-current-resources frees the inner entries;
+    ;; once restore! has run, no catch can fire to release the outer context.
+    ;; The async error handler is the second arg to `.then` (not a trailing
+    ;; `.catch`) for the same reason — a throw from the success handler must
+    ;; not be caught and mistaken for a body failure.
+    (let [value (try
+                  (body-fn)
+                  (catch :default e
+                    (stack-release-current-resources)
+                    (restore!)
+                    (throw e)))]
+      (if (instance? js/Promise value)
+        ;; restore! is chained AFTER body-fn's promise, so body-fn's own
+        ;; .then continuations (queued first) still see the fresh atom —
+        ;; async tracks land in the inner ctx, not the restored outer.
+        (.then value
+               (fn [resolved]
+                 (restore!)
+                 (build-ctx resolved))
+               (fn [e]
+                 (stack-release-current-resources)
+                 (restore!)
+                 (throw e)))
+        (do (restore!) (build-ctx value))))))
 
 
-(defmacro return-resource-seq
-  "Run code and return both the return value and the resources the code created.
-  Returns:
-  {:return-value retval
-  :resource-seq resources}"
-  [& body]
-  `(stack-with-bound-resource-seq (list) ~@body))
+(defn bind-and-execute
+  "Bind a closeable context's entries as the current context for the
+  duration of body-fn, so tracks inside attach to ctx and dispose on its
+  close(). Throws if ctx is already closed. JVM analogue: with-bound!."
+  [ctx body-fn]
+  (when (.-closed ctx)
+    (throw (ex-info "Cannot bind: closeable context is closed" {:ctx ctx})))
+  (let [old-ctx *resource-context*
+        old-bound? *bound-resource-context?*]
+    (set! *resource-context* (.-entries ctx))
+    (set! *bound-resource-context?* true)
+    (try
+      (body-fn)
+      (finally
+        (set! *resource-context* old-ctx)
+        (set! *bound-resource-context?* old-bound?)))))
 
 
 (def gc-finalization-registry (js/FinalizationRegistry. stack-do-release))
-(def gc-weak-reference-set (js/WeakSet.))
-
-(defn- gc-create-reference
-  [item dispose-fn ptr-constructor]
-  (let [retval (ptr-constructor item gc-finalization-registry
-                                (fn [this-ref]
-                                  (.delete gc-weak-reference-set this-ref)
-                                  (dispose-fn)))]
-    (.add gc-weak-reference-set retval)
-    retval))
-
-(defn gc-reference
-  [item dispose-fn]
-  (gc-create-reference item dispose-fn #(into [] '(%1 %2 %3))))
 
 (defn gc-track-gc-only
+  "Low-level gc-only tracker; prefer `track`. dispose-fn must NOT close
+  over item, or item never becomes collectable and the registry never
+  fires."
   [item dispose-fn]
-  (gc-reference item dispose-fn)
+  (.register gc-finalization-registry item dispose-fn)
   item)
 
 (defn gc-track
+  "Low-level combined (gc + stack, first-wins) tracker; prefer `track`.
+  Despite the name this is NOT gc-only: it registers with both the
+  FinalizationRegistry and the current stack context.
+
+  Both the FR callback and stack-release invoke the same `wrapped` thunk,
+  so the `fired?` CAS is what makes dispose run exactly once (first-wins).
+  On that first run `wrapped` unregisters its token so a later GC can't
+  re-enter. Single-path trackers don't need this — their store is walked
+  once and FR fires once per registration."
   [item dispose-fn]
-  (-> (gc-reference item dispose-fn)
-      (stack-track))
-  item)
+  (let [token #js {}
+        fired? (atom false)
+        wrapped (fn []
+                  (when (compare-and-set! fired? false true)
+                    (.unregister gc-finalization-registry token)
+                    (dispose-fn)))]
+    (.register gc-finalization-registry item wrapped token)
+    (stack-track wrapped wrapped)
+    item))
 
 (defn track-impl
   [item dispose-fn track-type]
   (case track-type
-        ; Need to correctly handle sets, so that this double
-        ; situation can be handled correctly.
-        ;#{"gc" "stack"} (gc-track item dispose-fn)
         "gc" (gc-track-gc-only item dispose-fn)
-        "stack" (stack-track item dispose-fn)))
+        "stack" (stack-track item dispose-fn)
+        "gc_and_stack" (gc-track item dispose-fn)))
 
 (defn in-stack-resource-context?
   "Returns true if the current running code is inside a stack
@@ -179,34 +253,39 @@ This is probably a memory leak.")))
         "gc")
       (string? track-type)
       track-type
+      ;; An array is a JSON-safe spelling of a set; wrapping in js/Set
+      ;; makes order and duplicates irrelevant.
+      (or (array? track-type) (instance? js/Set track-type))
+      (let [s (js/Set. track-type)]
+        (cond
+          (and (.has s "gc") (.has s "stack")) "gc_and_stack"
+          (.has s "gc") "gc"
+          (.has s "stack") "stack"
+          :else track-type))
       :else
       track-type)))
 
 
 (defn track
-  "Track a resource. If the item is a clojurescript function it can be cleaned up
-  by the stack system with no further dispose function. Objects tracked by the
-  gc need to have a dispose fn that does *not* reference the tracked object.
+  "Track a resource for cleanup. Public entry point; validates and
+  dispatches. Options is a JS object with keys `tracktype` and `disposefn`.
+  A function item self-disposes (no disposefn needed); a gc disposefn must
+  NOT reference item. Tracking on \"stack\"/\"auto\" with no context open
+  warns, since it guarantees a leak.
 
-  Using stack-based resource tracking when there is no stack resource context
-  open will generate a warning every time as it guarantees a memory leak.
-
-
-
-  Options:
-
-  * `:track-type` - Track types can be :gc, :stack, [:gc :stack] or :auto with :auto being the default
-     tracking type.
-
-     * `gc` - Cleanup will be called just after the original object is garbage collected.
-     * `stack` - Get cleaned up when the stack resource context is cleaned up.  This means a stack
-        returns context must be open.
-     * `auto`: Will use stack if a stack is open and gc if one is not."
+  `tracktype` (default \"auto\"); arrays and JS Sets are interchangeable,
+  and \"gc_and_stack\" is internal, not a public value:
+     * \"gc\"            - cleanup just after item is garbage collected.
+     * \"stack\"         - cleanup when the open stack context closes.
+     * \"auto\"          - stack if a context is open, else gc.
+     * [\"gc\" \"stack\"]  - first-wins; stack release unregisters the gc
+                          path so dispose fires exactly once."
   ([item keymap]
-   (let [track-type (.-tracktype keymap)
+   (let [keymap (or keymap #js {})
+         track-type (.-tracktype keymap)
          dispose-fn (.-disposefn keymap)
          track-type (normalize-track-type track-type)]
-     (when (and (= track-type "gc")
+     (when (and (or (= track-type "gc") (= track-type "gc_and_stack"))
                 (not dispose-fn))
        (throw (ex-info "gc track types must have a dispose function that does *not*
 reference item."
@@ -222,33 +301,31 @@ reference item."
    (track item nil)))
 
 
-(defmacro stack-resource-context
-  "Stack resource context.  When this context unwinds, stack resource declared within
-  will be released."
-  [& body]
-  `(stack-with-resource-context ~@body))
-
-
-(defmacro releasing!
-  "Resources allocated within this stack frame will be released when
-  this code returns. Synonym for [[stack-resource-context]]."
-  [& body]
-  `(stack-with-resource-context ~@body))
+(defn releasing-fn
+  "Run body-fn with a fresh resource context bound; release every tracked
+  resource (LIFO) on return or throw, and return body-fn's value. The
+  callable analogue of tech.resource's `releasing!` macro: squint macros
+  can't expand across a compiled-module import, so JS consumers wrap their
+  body in a thunk instead. Dynamic vars are saved/restored by hand because
+  squint compiles ^:dynamic to a plain module var."
+  [body-fn]
+  (let [old-ctx *resource-context*
+        old-bound? *bound-resource-context?*]
+    (set! *resource-context* (atom (list)))
+    (set! *bound-resource-context?* true)
+    (try
+      (body-fn)
+      (finally
+        (stack-release-current-resources)
+        (set! *resource-context* old-ctx)
+        (set! *bound-resource-context?* old-bound?)))))
 
 
 (defn chain-resources
-  "Chain an older resource to a newer (derived) one such that the older
-  resource cannot go out of gc scope before the newer resource has.  This
-  allows you to create 'sub' objects and ensure the parent object cannot get
-  cleaned up before 'sub' objects.
-
-
-  This is a very costly way of doing this and if misused it can lead to false
-  OOM situations.  The reason is that the link to the parent object is only broken
-  *after* the GC run so it takes as many gc runs as the depth of the object graph so
-  your code can easily create object graphs faster than it will cause gc runs.
-
-  Because of this it is much better to just have a member variable or metadata
-  that points back to the parent."
+  "Pin old-resource alive until new-resource is gc'd, by registering a
+  gc-dispose on new-resource that holds old-resource. Costly and a false-OOM
+  risk: the link breaks only after a GC run, so freeing a chain of depth N
+  takes N runs and code can outpace the collector. Prefer a back-pointer
+  (member field or metadata) to the parent instead."
   [new-resource old-resource]
   (gc-track-gc-only new-resource (constantly old-resource)))

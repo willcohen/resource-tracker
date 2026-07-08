@@ -1,0 +1,19 @@
+;; deps.edn for JVM-side parity tests against tech.resource.
+;;
+;; resource-tracker is primarily a Squint/CLJS port consumed via npm.
+;; This deps.edn exists only so the cljc parity tests in
+;; test/cljc/resource_test.cljc can load tech.resource under JVM Clojure
+;; and assert that resource-tracker's CLJS behaviour matches the
+;; original.
+;;
+;; The :test alias loads tech.resource as a :local/root sibling. If the
+;; sibling path is wrong on a given machine, override with -Sdeps.
+{:paths []
+ :deps {techascent/tech.resource {:local/root "../tech.resource"}}
+ :aliases
+ {:test
+  {:extra-paths ["test/cljc"]
+   :extra-deps {io.github.cognitect-labs/test-runner
+                {:git/tag "v0.5.1"
+                 :git/sha "dfb30dd"}}
+   :main-opts ["-m" "cognitect.test-runner" "-d" "test/cljc"]}}}
