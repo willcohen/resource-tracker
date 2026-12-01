@@ -19,6 +19,15 @@ npm install resource-tracker
 Requires Node 18.18+, the floor for `Symbol.dispose` /
 `Symbol.asyncDispose`.
 
+resource-tracker imports `squint-cljs/core.js` at run time. It declares
+squint-cljs 0.16.215 or later as a peer dependency, and npm 7 and later
+install it automatically. If your package manager does not install peer
+dependencies, install squint-cljs too:
+
+```sh
+npm install resource-tracker squint-cljs
+```
+
 ## Usage from JavaScript
 
 Deterministic cleanup at scope exit:

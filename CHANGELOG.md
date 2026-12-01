@@ -3,6 +3,19 @@
 All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.0.2] - 2026-12-01
+
+### Changed
+- squint-cljs is a peer dependency, `>=0.16.215`, with no upper limit. A
+  later squint release does not need a new resource-tracker release.
+- The build uses squint-cljs 0.16.215, an exact devDependency.
+- The JVM parity tests use tech.resource 5.09 from Clojars. A local
+  checkout of tech.resource is not necessary.
+
+### Added
+- CI runs the squint and JVM parity tests on each push. A weekly job runs
+  the squint tests with the latest squint-cljs.
+
 ## [0.0.1] - 2026-07-08
 
 First real release. Ports tech.resource to Squint as an ES module that works

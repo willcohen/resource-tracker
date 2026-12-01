@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+# The event name keeps a scheduled run from cancelling a push run on the
+# same branch.
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # No npm cache and no `npm ci`: package-lock.json is not committed.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - uses: DeLaGuardo/setup-clojure@13.7.0
+        with:
+          cli: latest
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.m2
+            ~/.gitlibs
+          key: clojure-deps-${{ hashFiles('deps.edn') }}
+          restore-keys: clojure-deps-
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Squint parity suite
+        run: npm test
+
+      - name: JVM parity suite
+        run: npm run test:parity:clj
+
+  # The squint-cljs peer range has no upper limit, so a consumer can run a
+  # squint newer than the devDependency pin. This job tests that case.
+  squint-latest:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
+      - name: Install dependencies with the latest squint-cljs
+        run: |
+          npm install
+          npm install --no-save squint-cljs@latest
+
+      # squint-cljs does not export package.json, and `npm ls` exits nonzero
+      # when the version differs from the devDependency pin.
+      - name: Show the squint-cljs version
+        run: node -p "JSON.parse(require('fs').readFileSync('node_modules/squint-cljs/package.json', 'utf8')).version"
+
+      - name: Squint parity suite
+        run: npm test
