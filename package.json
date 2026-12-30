@@ -1,6 +1,6 @@
 {
   "name": "resource-tracker",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "A squint port of tech.resource.",
   "keywords": [
     "resource-management",
