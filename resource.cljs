@@ -7,7 +7,7 @@
 (ns resource
   (:require [clojure.string :as string]))
 
-(defonce ^:dynamic *resource-context* (atom (list)))
+(defonce ^:dynamic *resource-context* (atom #js []))
 
 (defonce ^:dynamic *bound-resource-context?* false)
 
@@ -39,7 +39,12 @@
         :else (throw
                (js/Error. (str "item is not a function or disposable: " (type item)))))
       (catch :default e
-        (js/console.warn (string/join " " [e "Failed to release" item]))))))
+        (try
+          (js/console.warn (string/join " " [e "Failed to release" item]))
+          (catch :default _
+            (try
+              (js/console.warn e "Failed to release" item)
+              (catch :default _ nil))))))))
 
 (defn stack-track
   "Low-level stack-mode tracker; prefer `track` for validation and
@@ -54,7 +59,7 @@
    (when-not *bound-resource-context?*
      (js/console.log "Stack resource tracking used but no resource context bound.
 This is probably a memory leak."))
-   (swap! *resource-context* conj [item dispose-fn])
+   (.push @*resource-context* #js [item dispose-fn])
    item)
   ([item]
    (stack-track item item)))
@@ -64,13 +69,13 @@ This is probably a memory leak."))
   They will not be released unless added again with track"
   [pred]
   (loop [resources @*resource-context*]
-    ;; `apply list` (not `doall`) is load-bearing: squint's `doall`
-    ;; on a lazy seq returns a plain Array, and `conj` on an Array
-    ;; appends (FIFO) instead of prepending (LIFO). Re-listing keeps
-    ;; the atom's value a List so `stack-track`'s `swap! ... conj`
-    ;; preserves head-first ordering.
-    (let [retval (filter (comp pred first) resources)
-          leftover (apply list (remove (comp pred first) resources))]
+    (let [retval   #js []
+          leftover #js []]
+      (dotimes [i (.-length resources)]
+        (let [entry (aget resources i)]
+          (if (pred (aget entry 0))
+            (.push retval entry)
+            (.push leftover entry))))
       (if-not (compare-and-set! *resource-context* resources leftover)
         (recur @*resource-context*)
         retval))))
@@ -87,29 +92,33 @@ This is probably a memory leak."))
   "Release this resource and remove it from tracking.  Exceptions propagate to callers."
   [item]
   (when item
-    (reduce (fn [_ entry]
-              (stack-do-release (second entry)))
-            nil
-            (stack-ignore-resources #(identical? item %)))))
+    (let [entries (stack-ignore-resources #(identical? item %))]
+      (loop [i (dec (.-length entries))]
+        (when (>= i 0)
+          (stack-do-release (aget (aget entries i) 1))
+          (recur (dec i)))))))
 
 
 (defn stack-release-resource-seq
   "Release the [item dispose-fn] entries of a captured resource seq (e.g.
-  a closeable context's entries). Dispose errors are logged by
-  stack-do-release, not surfaced to the caller."
-  [res-ctx & {:keys [pred]
-              :or {pred identity}}]
-  (reduce (fn [_ [_ dispose-fn]]
-            (stack-do-release dispose-fn))
-          nil
-          (filter (comp pred first) res-ctx)))
+  a closeable context's entries) in LIFO order. Dispose errors are logged
+  by stack-do-release, not surfaced to the caller."
+  [res-ctx & {:keys [pred]}]
+  (let [arr (if (array? res-ctx) res-ctx (js/Array.from res-ctx))]
+    (loop [i (dec (.-length arr))]
+      (when (>= i 0)
+        (let [entry (aget arr i)]
+          (when (or (nil? pred) (pred (aget entry 0)))
+            (stack-do-release (aget entry 1))))
+        (recur (dec i))))))
 
 
 (defn stack-release-current-resources
   "Release tracked resources matching pred (default: all). Continues past
   a throwing dispose; errors are logged, not surfaced."
   ([pred]
-   (let [leftover (stack-ignore-resources pred)]
+   (let [pred (or pred (constantly true))
+         leftover (stack-ignore-resources pred)]
      (stack-release-resource-seq leftover)))
   ([]
    (stack-release-current-resources (constantly true))))
@@ -122,7 +131,7 @@ This is probably a memory leak."))
   (when-not (.-closed ctx)
     (set! (.-closed ctx) true)
     (stack-release-resource-seq @(.-entries ctx))
-    (reset! (.-entries ctx) (list))))
+    (reset! (.-entries ctx) #js [])))
 
 
 (defn make-closeable-context
@@ -139,7 +148,7 @@ This is probably a memory leak."))
   [body-fn]
   (let [old-ctx *resource-context*
         old-bound? *bound-resource-context?*
-        fresh-atom (atom (list))
+        fresh-atom (atom #js [])
         restore! (fn []
                    (set! *resource-context* old-ctx)
                    (set! *bound-resource-context?* old-bound?))
@@ -163,8 +172,10 @@ This is probably a memory leak."))
     (let [value (try
                   (body-fn)
                   (catch :default e
-                    (stack-release-current-resources)
-                    (restore!)
+                    (try
+                      (stack-release-current-resources)
+                      (finally
+                        (restore!)))
                     (throw e)))]
       (if (instance? js/Promise value)
         ;; restore! is chained AFTER body-fn's promise, so body-fn's own
@@ -175,8 +186,10 @@ This is probably a memory leak."))
                  (restore!)
                  (build-ctx resolved))
                (fn [e]
-                 (stack-release-current-resources)
-                 (restore!)
+                 (try
+                   (stack-release-current-resources)
+                   (finally
+                     (restore!)))
                  (throw e)))
         (do (restore!) (build-ctx value))))))
 
@@ -311,14 +324,16 @@ reference item."
   [body-fn]
   (let [old-ctx *resource-context*
         old-bound? *bound-resource-context?*]
-    (set! *resource-context* (atom (list)))
+    (set! *resource-context* (atom #js []))
     (set! *bound-resource-context?* true)
     (try
       (body-fn)
       (finally
-        (stack-release-current-resources)
-        (set! *resource-context* old-ctx)
-        (set! *bound-resource-context?* old-bound?)))))
+        (try
+          (stack-release-current-resources)
+          (finally
+            (set! *resource-context* old-ctx)
+            (set! *bound-resource-context?* old-bound?)))))))
 
 
 (defn chain-resources

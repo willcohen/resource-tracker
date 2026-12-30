@@ -7,7 +7,7 @@
 ;; JS-specific surface with no JVM analogue (FinalizationRegistry GC,
 ;; Symbol.dispose/asyncDispose, make-closeable-context, identity-vs-= match).
 ;;
-;;   :clj  leg: npm run test:parity:clj   (requires ../tech.resource)
+;;   :clj  leg: npm run test:parity:clj   (tech.resource 5.09 from Clojars)
 ;;   :cljs leg: npm test                  (squint-compiles, node --expose-gc)
 
 (ns resource-test
@@ -155,6 +155,15 @@
     (fn []
       (is (= stack-tag (normalize-track* auto-arg))
           "inside a stack context, :auto resolves to :stack"))))
+
+(deftest falsy-tracked-items-release
+  (let [fired (atom 0)]
+    (with-stack-context*
+      (fn []
+        (track* false (stack-opts #(swap! fired inc)))
+        (track* nil (stack-opts #(swap! fired inc)))))
+    (is (= 2 @fired)
+        "false and nil tracked items both release when the stack context exits")))
 
 ;; Mirror: gc_resource_test.clj/gc-resources. :clj-only: it drives
 ;; (System/gc) + (Thread/sleep), which V8 can't replicate deterministically.
@@ -652,6 +661,90 @@
              new-res #js {:id "child"}
              ret (.chain_resources resource new-res old-res)]
          (is (identical? new-res ret) "chain-resources returns the newer resource")))
+
+     (deftest cljs-nil-pred-and-falsy-items-release
+       (cleanup!)
+       (let [fired (atom 0)
+             ctx (.make_closeable_context
+                  resource
+                  (fn []
+                    (.stack_track resource false (fn [] (swap! fired inc)))
+                    (.stack_track resource nil (fn [] (swap! fired inc)))
+                    (.stack_track resource js/undefined (fn [] (swap! fired inc)))
+                    nil))]
+         (.stack_release_resource_seq resource @(.-entries ctx) :pred nil)
+         (is (= 3 @fired)
+             "stack-release-resource-seq with :pred nil releases false, null, and undefined"))
+       (let [fired (atom 0)]
+         (.stack_track resource false (fn [] (swap! fired inc)))
+         (.stack_release_current_resources resource nil)
+         (is (= 1 @fired)
+             "stack-release-current-resources with nil pred releases tracked resources")))
+
+     (deftest cljs-unstringifiable-disposer-preserves-error-and-restores-context
+       (cleanup!)
+       (let [orig (.-warn js/console)
+             earlier (atom [])
+             null-proto (js/Object.create nil)
+             bad-to-string #js {:toString (fn [] (throw (js/Error. "toString-boom")))}]
+         (aset null-proto (.-dispose js/Symbol)
+               (fn [] (throw (js/Error. "dispose-boom"))))
+         (aset bad-to-string (.-dispose js/Symbol)
+               (fn [] (throw (js/Error. "dispose-boom-2"))))
+         (set! (.-warn js/console) (fn [& _]))
+         (try
+           (let [caught (try
+                          (.releasing_fn
+                           resource
+                           (fn []
+                             (.stack_track resource #js {:id "earlier"}
+                                           (fn [] (swap! earlier conj "earlier")))
+                             (.stack_track resource null-proto)
+                             (.stack_track resource bad-to-string)
+                             (.stack_track resource #js {:id "sym"}
+                                           (fn [] (throw (js/Symbol "boom"))))
+                             (throw (js/Error. "body-error"))))
+                          nil
+                          (catch :default e e))]
+             (is (= "body-error" (some-> caught .-message))
+                 "original body error is preserved when warning formatting fails")
+             (is (= ["earlier"] @earlier)
+                 "earlier disposer still runs after unstringifiable release failures")
+             (is (false? (.in_stack_resource_context_QMARK_ resource))
+                 "bound context flag is restored to false"))
+           (finally
+             (set! (.-warn js/console) orig)))))
+
+     (deftest cljs-large-stack-context-releases-lifo
+       (cleanup!)
+       (let [n 50000
+             count-atom (atom 0)
+             first-released (atom nil)
+             last-released (atom nil)]
+         (.releasing_fn
+          resource
+          (fn []
+            (dotimes [i n]
+              (let [idx i]
+                (.stack_track resource idx
+                              (fn []
+                                (when (nil? @first-released)
+                                  (reset! first-released idx))
+                                (reset! last-released idx)
+                                (swap! count-atom inc)))))))
+         (is (= n @count-atom) "all 50,000 items release without stack overflow")
+         (is (= (dec n) @first-released) "most recent item releases first (LIFO)")
+         (is (= 0 @last-released) "first tracked item releases last (LIFO)")))
+
+     (deftest cljs-duplicate-stack-release-is-lifo
+       (cleanup!)
+       (let [order (atom [])
+             item #js {:id "dup"}]
+         (.stack_track resource item (fn [] (swap! order conj 1)))
+         (.stack_track resource item (fn [] (swap! order conj 2)))
+         (.stack_release resource item)
+         (is (= [2 1] @order)
+             "releasing duplicate tracks of the same item fires disposers LIFO")))
 
      ;; No test for overlapping concurrent contexts: that limitation is
      ;; documented on make-closeable-context (module-global *resource-context*,
