@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # No npm cache and no `npm ci`: package-lock.json is not committed.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - uses: DeLaGuardo/setup-clojure@13.7.0
+        with:
+          cli: latest
+
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.m2
+            ~/.gitlibs
+          key: clojure-deps-${{ hashFiles('deps.edn') }}
+          restore-keys: clojure-deps-
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Squint parity suite
+        run: npm test
+
+      - name: JVM parity suite
+        run: npm run test:parity:clj

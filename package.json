@@ -33,13 +33,16 @@
   "engines": {
     "node": ">=18.18.0"
   },
-  "dependencies": {
-    "squint-cljs": "^0.14.202"
+  "peerDependencies": {
+    "squint-cljs": ">=0.16.215"
+  },
+  "devDependencies": {
+    "squint-cljs": "0.16.220"
   },
   "scripts": {
-    "build": "npx squint compile resource.cljs",
-    "build:test:cljc": "cd test/cljc && npx squint compile resource_test.cljc",
-    "prepare": "npm run build",
+    "build": "squint compile resource.cljs",
+    "build:test:cljc": "cd test/cljc && squint compile resource_test.cljc",
+    "prepack": "npm run build",
     "test": "npm run test:parity:cljs",
     "test:parity:clj": "clojure -M:test",
     "test:parity:cljs": "npm run build && npm run build:test:cljc && node --expose-gc test/cljc/resource_test.mjs",
